@@ -1,0 +1,8 @@
+#!/bin/sh
+# use-jdk N: print the exports that switch the shell to JDK N (17, 21, 25 ...).
+#   eval "$(use-jdk 25)"
+set -eu
+v="${1:?usage: eval \"\$(use-jdk MAJOR)\"}"
+[ -x "/opt/jdk/$v/bin/java" ] || { echo "echo 'use-jdk: no JDK $v. Installed: $(ls /opt/jdk | grep -v default | tr '\n' ' ')' >&2; false"; exit 0; }
+echo "export JAVA_HOME=/opt/jdk/$v"
+echo "export PATH=/opt/jdk/$v/bin:\$(echo \"\$PATH\" | sed 's#/opt/jdk/[^:]*/bin:##g')"

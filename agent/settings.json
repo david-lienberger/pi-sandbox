@@ -1,0 +1,7 @@
+{
+  "enableInstallTelemetry": false,
+  "skills": [
+    "/home/node/.pi/agent/sandbox-skills",
+    "/home/node/.pi/agent/local-skills"
+  ]
+}

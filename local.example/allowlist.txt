@@ -1,0 +1,5 @@
+# Extra domains the sandbox may reach through the proxy.
+# Merged with proxy/allowlist.txt by `./setup.sh` and `./setup.sh --reload-proxy`.
+#
+# artifacts.example.com
+# .docs.example.com

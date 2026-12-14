@@ -1,0 +1,11 @@
+# Defaults for local use; the sandbox overrides them with SPRING_DATASOURCE_* from db.sh.
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/demo
+    username: demo
+    password: demo
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health

@@ -1,0 +1,66 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "schedule": ["before 6am on Monday"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "matchManagers": ["dockerfile", "custom.regex"],
+      "groupName": "sandbox dependencies",
+      "groupSlug": "sandbox-deps"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "npm packages pinned as ARGs in Containerfile",
+      "managerFilePatterns": ["/^Containerfile$/"],
+      "matchStrings": [
+        "ARG PI_VERSION=(?<currentValue>[^\\s]+)\\n"
+      ],
+      "depNameTemplate": "@earendil-works/pi-coding-agent",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "playwright-core pinned as ARG in Containerfile",
+      "managerFilePatterns": ["/^Containerfile$/"],
+      "matchStrings": [
+        "ARG PLAYWRIGHT_CORE_VERSION=(?<currentValue>[^\\s]+)\\n"
+      ],
+      "depNameTemplate": "playwright-core",
+      "datasourceTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "osv-scanner pinned as ARG in Containerfile",
+      "managerFilePatterns": ["/^Containerfile$/"],
+      "matchStrings": [
+        "ARG OSV_SCANNER_VERSION=(?<currentValue>[^\\s]+)\\n"
+      ],
+      "depNameTemplate": "google/osv-scanner",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Maven pinned as ARG in Containerfile",
+      "managerFilePatterns": ["/^Containerfile$/"],
+      "matchStrings": [
+        "ARG MAVEN_VERSION=(?<currentValue>[^\\s]+)\\n"
+      ],
+      "depNameTemplate": "apache/maven",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^maven-(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Container images pinned in config.sh",
+      "managerFilePatterns": ["/^config\\.sh$/"],
+      "matchStrings": [
+        "PIS_(?:PROXY|KIRO_GW|PG)_IMAGE=\\x22\\$\\{PIS_(?:PROXY|KIRO_GW|PG)_IMAGE:-(?<depName>[^:@\\x22]+)(?::(?<currentValue>[^@\\x22]+))?(?:@(?<currentDigest>sha256:[a-f0-9]+))?\\}\\x22"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}

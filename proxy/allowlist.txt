@@ -1,0 +1,33 @@
+# Domains the sandbox may reach through the proxy.
+# A leading dot matches the domain itself and all subdomains.
+# Do not list both "x.com" and ".x.com" (squid treats that as a conflict).
+# Organization-specific domains belong in local/allowlist.txt (merged by setup.sh).
+# After editing: ./setup.sh --reload-proxy
+
+# GitHub login (device flow) and Copilot API
+.github.com
+.githubcopilot.com
+.githubusercontent.com
+
+# Package registries
+registry.npmjs.org
+repo.maven.apache.org
+.maven.org
+.gradle.org
+
+# Python packages: PyPI index and package downloads.
+pypi.org
+files.pythonhosted.org
+
+# Go modules and toolchain downloads via the default GOPROXY/GOSUMDB.
+# proxy.golang.org redirects module archives to storage.googleapis.com.
+proxy.golang.org
+sum.golang.org
+storage.googleapis.com
+
+# Go vulnerability database (govulncheck) and OSV database (osv-scanner).
+vuln.go.dev
+api.osv.dev
+
+# Web search (extensions/websearch.ts): DuckDuckGo Lite only
+lite.duckduckgo.com

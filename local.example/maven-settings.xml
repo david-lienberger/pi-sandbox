@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Optional Maven settings override. If placed at local/maven-settings.xml,
+     `pis` mounts it over /usr/local/etc/maven-settings.xml:ro.
+     Uncomment and adjust the <mirrors> block to route Maven through your mirror. -->
+<settings>
+  <!--
+  <mirrors>
+    <mirror>
+      <id>company-mirror</id><name>Company Artifact Mirror</name>
+      <url>https://artifacts.example.com/artifactory/mvn</url>
+      <mirrorOf>*</mirrorOf>
+    </mirror>
+  </mirrors>
+  -->
+  <proxies>
+    <proxy>
+      <id>pis-https</id><active>true</active><protocol>https</protocol>
+      <host>pi-proxy</host><port>3128</port>
+      <nonProxyHosts>localhost|127.0.0.1|pi-postgres|pi-kiro-gw</nonProxyHosts>
+    </proxy>
+    <proxy>
+      <id>pis-http</id><active>true</active><protocol>http</protocol>
+      <host>pi-proxy</host><port>3128</port>
+      <nonProxyHosts>localhost|127.0.0.1|pi-postgres|pi-kiro-gw</nonProxyHosts>
+    </proxy>
+  </proxies>
+</settings>

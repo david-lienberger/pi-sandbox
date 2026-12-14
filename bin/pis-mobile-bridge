@@ -1,0 +1,781 @@
+#!/usr/bin/env node
+"use strict";
+// pis-mobile-bridge: host-side bridge that lets one sandboxed pi session look at (and, if allowed,
+// drive) a running iOS Simulator or Android Emulator. Started and stopped by `pis --mobile`.
+// Zero dependencies (Node stdlib only).
+//
+//   pis-mobile-bridge --socket PATH [--token-file F] [--read-token-file F]
+//                     [--deny-dir DIR]... [--parent-pid PID]
+//
+// Token files (mode 0600, owned by pis) are read once at startup. A request needs
+// `Authorization: Bearer <token>`:
+//   token       (--token-file, `pis --mobile-interact`)   every endpoint
+//   read token  (--read-token-file, `pis --mobile`/--plan) devices, screenshot, logs, ui only
+//
+//   GET  /devices                                  usable simulators/emulators            (read)
+//   POST /screenshot {platform, deviceId?}         image/png                              (read)
+//   GET  /logs?platform=&lines=&deviceId=          recent device log lines, text/plain    (read)
+//   GET  /ui?platform=&deviceId=                   on-screen elements with bounds, JSON    (read)
+//   POST /tap        {platform, x, y, deviceId?}   adb input tap / idb ui tap             (interact)
+//   POST /type       {platform, text, deviceId?}   adb input text / idb ui text           (interact)
+//   POST /open-url   {platform, url, deviceId?}    simctl openurl / am start VIEW         (interact)
+//
+// Host env (never settable from the sandbox):
+//   PIS_MOBILE_URL_SCHEMES="myapp myapp-dev"  schemes /open-url accepts. Default: none. Browser
+//                                             and system schemes (http, x-safari-https, intent,
+//                                             itms-services, ...) are refused even when listed.
+//   PIS_MOBILE_ALLOW_PHYSICAL=1               also allow physical Android devices (default:
+//                                             emulator-* only). iOS is always simulators only.
+//
+// Safety model: a fixed allowlist, not a remote shell. Every field is validated, the target device
+// is always resolved here and passed explicitly (never the tool's default device), and each
+// request runs one fixed argv through execFile with an absolute binary path resolved at startup,
+// cwd "/", and a minimal environment. Nothing is written to disk except the socket and, for an iOS
+// screenshot, one PNG in a private temp directory that is deleted as soon as it has been read.
+
+const http = require("node:http");
+const fs = require("node:fs");
+const net = require("node:net");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { execFile } = require("node:child_process");
+
+const MAX_BODY = 16 * 1024;
+const MAX_TEXT = 500;
+const MAX_URL = 2048;
+const MAX_COORD = 100000;
+const MAX_LINES = 1000;
+const DEFAULT_LINES = 100;
+const MAX_LOG_BYTES = 1024 * 1024;
+const MAX_OUTPUT = 32 * 1024 * 1024;
+const MAX_UI_OUTPUT = 8 * 1024 * 1024;   // raw uiautomator XML / idb JSON accepted from the device
+const MAX_UI_ELEMENTS = 500;             // elements returned; `truncated` says when there were more
+const MAX_UI_STRING = 200;
+const MAX_UI_DEPTH = 64;
+// iOS element types that are controls: listed (and marked clickable) even without a label, so an
+// icon-only back button still has a center to tap.
+const IOS_CONTROLS = new Set(["button", "link", "switch", "slider", "textfield", "securetextfield", "searchfield", "tab", "stepper"]);
+const DEFAULT_TIMEOUT_MS = 30 * 1000;
+const LOGS_TIMEOUT_MS = 60 * 1000;
+const UI_TIMEOUT_MS = 45 * 1000;
+const MAX_QUEUE = 4;
+const MIN_TOKEN_LENGTH = 32;
+const TOOLS = ["xcrun", "adb", "idb"];
+
+// Starts alphanumeric so it can never be parsed as an option (-s, --udid). Covers simulator UDIDs and adb
+// serials (`emulator-5554`, `R58M123ABC`, `192.168.1.20:5555`).
+const DEVICE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const EMULATOR_SERIAL = /^emulator-\d{1,5}$/;
+const SCHEME = /^[a-z][a-z0-9+.-]{0,31}$/;
+// No whitespace, quotes, backticks, `$`, `;`, `|`, `<>`, `(){}`, `\`, `*`. `&` stays for query
+// strings; on Android the URL is additionally single-quoted for the device shell.
+const URL_CHARS = /^[A-Za-z0-9\-._~:/?#[\]@!+,=%&]+$/;
+// Schemes that open a browser, install software, place calls/messages or run automation. Refused
+// even when listed in PIS_MOBILE_URL_SCHEMES: each one is a way off the device or out of the app.
+const RESERVED_SCHEMES = new Set([
+  "http", "https", "x-safari-http", "x-safari-https", "file", "javascript", "data", "vbscript", "blob",
+  "about", "ftp", "ws", "wss", "content", "intent", "market", "itms", "itms-apps", "itms-services",
+  "itms-appss", "apps", "tel", "telprompt", "sms", "mailto", "facetime", "facetime-audio", "shortcuts",
+  "workflow", "x-web-search", "prefs", "app-prefs", "app-settings", "googlechrome", "googlechromes",
+  "firefox", "brave", "opera-http", "opera-https", "microsoft-edge-http", "microsoft-edge-https",
+  "duckduckgo", "maps", "comgooglemaps", "geo", "calshow", "x-apple-reminder", "music", "shareddocuments",
+]);
+const IDB_HINT = "the user installs it on the host (see docs/verification.md#host-setup-macos), then restarts pis";
+// Environment handed to adb/xcrun/idb. Everything else (tokens, ANDROID_SERIAL, ...) is dropped.
+const CHILD_ENV = ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "DEVELOPER_DIR",
+  "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_ADB_SERVER_PORT"];
+
+const FIELDS = {
+  screenshot: ["platform", "deviceId"],
+  tap: ["platform", "x", "y", "deviceId"],
+  type: ["platform", "text", "deviceId"],
+  "open-url": ["platform", "url", "deviceId"],
+  logs: ["platform", "lines", "deviceId"],
+  ui: ["platform", "deviceId"],
+};
+
+class HttpError extends Error {
+  constructor(status, message, extra) {
+    super(message);
+    this.status = status;
+    this.extra = extra;
+  }
+}
+
+// Failure of a spawned command. kind: missing | timeout | too-large | failed
+class RunError extends Error {
+  constructor(kind, message, stderr = "") {
+    super(message);
+    this.kind = kind;
+    this.stderr = stderr;
+  }
+}
+
+// ---- configuration ----------------------------------------------------------------------------
+
+function parseSchemes(value = "") {
+  const schemes = new Set();
+  for (const raw of value.split(/[\s,]+/).filter(Boolean)) {
+    const s = raw.toLowerCase().replace(/:\/*$/, "");
+    if (!SCHEME.test(s)) throw new Error(`PIS_MOBILE_URL_SCHEMES: invalid scheme ${JSON.stringify(raw)}`);
+    if (RESERVED_SCHEMES.has(s)) throw new Error(`PIS_MOBILE_URL_SCHEMES: ${s}: is a browser/system scheme and cannot be allowed`);
+    schemes.add(s);
+  }
+  return schemes;
+}
+
+const isInside = (p, dir) => p === dir || p.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+const realOr = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+
+// PATH without relative entries or directories the sandbox can write to.
+function safePath(pathVar, denyDirs) {
+  const deny = denyDirs.map(realOr);
+  return pathVar.split(path.delimiter)
+    .filter((d) => d && path.isAbsolute(d) && !deny.some((x) => isInside(realOr(d), x)))
+    .join(path.delimiter);
+}
+
+// Resolve each tool once, at startup, to an absolute real path outside the deny dirs. A binary the
+// sandbox planted in the project (node_modules/.bin/adb, .venv/bin/idb) is never picked.
+function resolveBinaries(names, pathVar, denyDirs) {
+  const deny = denyDirs.map(realOr);
+  const out = {};
+  for (const name of names) {
+    out[name] = null;
+    for (const dir of pathVar.split(path.delimiter)) {
+      if (!dir || !path.isAbsolute(dir)) continue;
+      const file = path.join(dir, name);
+      try {
+        if (!fs.statSync(file).isFile()) continue;
+        fs.accessSync(file, fs.constants.X_OK);
+        const real = fs.realpathSync(file);
+        if (deny.some((x) => isInside(real, x) || isInside(realOr(dir), x))) continue;
+        out[name] = real;
+        break;
+      } catch { /* keep looking */ }
+    }
+  }
+  return out;
+}
+
+function childEnv(env, pathValue) {
+  const out = { PATH: pathValue };
+  for (const k of CHILD_ENV) if (env[k] !== undefined) out[k] = env[k];
+  return out;
+}
+
+// ---- input validation -------------------------------------------------------------------------
+
+function parsePlatform(v) {
+  if (v !== "ios" && v !== "android") throw new HttpError(400, 'platform must be "ios" or "android"');
+  return v;
+}
+
+function parseDeviceId(v) {
+  if (v === undefined) return undefined;
+  if (typeof v !== "string" || !DEVICE_ID.test(v)) {
+    throw new HttpError(400, "deviceId must be 1-64 characters of [A-Za-z0-9._:-] and start with a letter or digit");
+  }
+  return v;
+}
+
+function parseCoordinate(v, name) {
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > MAX_COORD) {
+    throw new HttpError(400, `${name} must be a number between 0 and ${MAX_COORD}`);
+  }
+  return Math.round(v);
+}
+
+function parseText(v, platform) {
+  if (typeof v !== "string" || v.length === 0 || v.length > MAX_TEXT) {
+    throw new HttpError(400, `text must be a string of 1-${MAX_TEXT} characters`);
+  }
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v)) throw new HttpError(400, "text must not contain control characters");
+  if (platform === "android") {
+    // `adb shell input text` only types ASCII, and reads `%s` as a space with no way to escape `%`.
+    if (!/^[\x20-\x7e]+$/.test(v)) throw new HttpError(400, "android text must be printable ASCII");
+    if (v.includes("%")) throw new HttpError(400, "android text must not contain %");
+  }
+  return v;
+}
+
+function parseUrl(v, schemes) {
+  if (typeof v !== "string" || v.length === 0 || v.length > MAX_URL) {
+    throw new HttpError(400, `url must be a string of 1-${MAX_URL} characters`);
+  }
+  const m = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(v);
+  if (!m) throw new HttpError(400, "url needs a scheme such as myapp:");
+  const scheme = m[1].toLowerCase();
+  if (RESERVED_SCHEMES.has(scheme)) {
+    throw new HttpError(403, `${scheme}: URLs are not allowed: browser and system schemes would let the device reach the network or other apps`);
+  }
+  if (!schemes.has(scheme)) {
+    throw new HttpError(403, `scheme ${scheme}: is not allowed; the user can list app schemes in PIS_MOBILE_URL_SCHEMES on the host`,
+      { allowedSchemes: [...schemes] });
+  }
+  if (!URL_CHARS.test(v)) {
+    throw new HttpError(400, "url contains characters that are not allowed (percent-encode spaces, quotes, $ ; | < > ( ) { } \\ *)");
+  }
+  return v;
+}
+
+function parseLines(v) {
+  if (v === undefined) return DEFAULT_LINES;
+  const n = typeof v === "number" ? v : /^\d{1,4}$/.test(String(v)) ? Number(v) : NaN;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_LINES) throw new HttpError(400, `lines must be an integer between 1 and ${MAX_LINES}`);
+  return n;
+}
+
+// Checks shape and every field of `input` for `action`; returns the normalized request.
+function validate(action, input, { schemes = new Set() } = {}) {
+  const fields = Object.hasOwn(FIELDS, action) ? FIELDS[action] : undefined;
+  if (!fields) throw new HttpError(404, "unknown action");
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new HttpError(400, "request must be a JSON object");
+  const unknown = Object.keys(input).filter((k) => !fields.includes(k));
+  if (unknown.length) throw new HttpError(400, `unknown field(s): ${JSON.stringify(unknown).slice(0, 200)}`);
+  const platform = parsePlatform(input.platform);
+  const req = { platform, deviceId: parseDeviceId(input.deviceId) };
+  if (action === "tap") { req.x = parseCoordinate(input.x, "x"); req.y = parseCoordinate(input.y, "y"); }
+  if (action === "type") req.text = parseText(input.text, platform);
+  if (action === "open-url") req.url = parseUrl(input.url, schemes);
+  if (action === "logs") req.lines = parseLines(input.lines);
+  return req;
+}
+
+// ---- command construction ---------------------------------------------------------------------
+
+// `adb shell` joins its arguments and hands them to a shell on the device, so caller-supplied
+// values are single-quoted for that shell. The host side never involves a shell.
+function shQuote(s) {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+// The one command for a validated request against a resolved device: { tool, args, timeout? }.
+// `out` is the file an iOS screenshot is written to (simctl does not write PNGs to stdout).
+function commandFor(action, req, device, out) {
+  const ios = req.platform === "ios";
+  const adb = ["-s", device];
+  switch (action) {
+    case "screenshot":
+      if (ios && !out) throw new Error("iOS screenshot needs an output file");
+      return ios
+        ? { tool: "xcrun", args: ["simctl", "io", device, "screenshot", "--type=png", out] }
+        : { tool: "adb", args: [...adb, "exec-out", "screencap", "-p"] };
+    case "tap":
+      return ios
+        ? { tool: "idb", args: ["ui", "tap", "--udid", device, String(req.x), String(req.y)] }
+        : { tool: "adb", args: [...adb, "shell", "input", "tap", String(req.x), String(req.y)] };
+    case "type":
+      return ios
+        ? { tool: "idb", args: ["ui", "text", "--udid", device, "--", req.text] }
+        : { tool: "adb", args: [...adb, "shell", "input", "text", shQuote(req.text.replace(/ /g, "%s"))] };
+    case "open-url":
+      return ios
+        ? { tool: "xcrun", args: ["simctl", "openurl", device, req.url] }
+        : { tool: "adb", args: [...adb, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", shQuote(req.url)] };
+    case "ui":
+      // Read-only. uiautomator writes the XML to the tty path, which exec-out turns into stdout.
+      return ios
+        ? { tool: "idb", args: ["ui", "describe-all", "--udid", device, "--json"], timeout: UI_TIMEOUT_MS, maxBuffer: MAX_UI_OUTPUT }
+        : { tool: "adb", args: [...adb, "exec-out", "uiautomator", "dump", "/dev/tty"], timeout: UI_TIMEOUT_MS, maxBuffer: MAX_UI_OUTPUT };
+    case "logs":
+      return ios
+        ? { tool: "xcrun", args: ["simctl", "spawn", device, "log", "show", "--last", "30s", "--style", "compact"], timeout: LOGS_TIMEOUT_MS }
+        : { tool: "adb", args: [...adb, "logcat", "-d", "-t", String(req.lines)], timeout: LOGS_TIMEOUT_MS };
+    default:
+      throw new HttpError(404, "unknown action");
+  }
+}
+
+// ---- output parsing ---------------------------------------------------------------------------
+
+function parseSimctlDevices(json) {
+  let data;
+  try { data = JSON.parse(json); } catch { throw new Error("unexpected simctl output"); }
+  const out = [];
+  for (const [runtime, list] of Object.entries(data?.devices ?? {})) {
+    if (!Array.isArray(list)) continue;
+    for (const d of list) {
+      if (d?.state !== "Booted" || typeof d.udid !== "string") continue;
+      out.push({ id: d.udid, name: String(d.name ?? ""), runtime: runtime.replace(/^com\.apple\.CoreSimulator\.SimRuntime\./, ""), state: d.state });
+    }
+  }
+  return out;
+}
+
+function parseAdbDevices(text) {
+  const out = [];
+  for (const line of text.split("\n")) {
+    if (line.startsWith("*") || line.startsWith("List of devices")) continue;
+    const m = /^(\S+)\s+(\S+)(?:\s+(.*))?$/.exec(line.trim());
+    if (!m) continue;
+    const details = {};
+    for (const tok of (m[3] ?? "").split(/\s+/)) {
+      const i = tok.indexOf(":");
+      if (i > 0) details[tok.slice(0, i)] = tok.slice(i + 1);
+    }
+    // A USB-attached device reports `usb:`; an emulator never does, whatever its serial says.
+    out.push({ id: m[1], state: m[2], emulator: EMULATOR_SERIAL.test(m[1]) && !details.usb, details });
+  }
+  return out;
+}
+
+const XML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+// Text from the device is data for the model: no control characters, bounded length.
+function cleanUiString(v) {
+  const s = String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim();
+  return s.length > MAX_UI_STRING ? s.slice(0, MAX_UI_STRING - 1) + "…" : s;
+}
+function unescapeXml(s) {
+  return s.replace(/&(?:#(\d{1,7})|#x([0-9a-fA-F]{1,6})|(amp|lt|gt|quot|apos));/g, (m, dec, hex, name) => {
+    if (name) return XML_ENTITIES[name];
+    const cp = dec ? Number(dec) : parseInt(hex, 16);
+    return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "";
+  });
+}
+
+// One normalized element: only non-empty fields, bounds {x,y,width,height} plus a tap `center` in
+// the same unit the platform's tap uses (Android pixels, iOS points).
+function uiElement({ type, text, label, id, x, y, width, height, enabled, clickable }) {
+  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+  const el = {};
+  const t = cleanUiString(type), tx = cleanUiString(text), lb = cleanUiString(label), i = cleanUiString(id);
+  if (t) el.type = t;
+  if (tx) el.text = tx;
+  if (lb) el.label = lb;
+  if (i) el.id = i;
+  if (!(tx || lb || i || clickable)) return null;
+  el.bounds = { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+  el.center = { x: Math.round(x + width / 2), y: Math.round(y + height / 2) };
+  if (enabled !== undefined) el.enabled = enabled;
+  if (clickable) el.clickable = true;
+  return el;
+}
+
+// `uiautomator dump /dev/tty` prints the XML and then a status line ("UI hierchary dumped to:
+// /dev/tty", sic), or only an error line. Take just the <hierarchy> span so the trailer never matters.
+function parseAndroidUi(raw) {
+  const start = raw.indexOf("<hierarchy");
+  const end = raw.lastIndexOf("</hierarchy>");
+  if (start < 0 || end < start) {
+    throw new HttpError(502, "uiautomator did not return a UI hierarchy (is the screen animating or locked?)",
+      { output: cleanUiString(raw.slice(0, 200)) });
+  }
+  const xml = raw.slice(start, end);
+  const elements = [];
+  let total = 0;
+  // Attribute-aware, so a `>` inside a quoted value does not end the tag.
+  for (const m of xml.matchAll(/<node((?:\s+[\w:.-]+="[^"]*")*)\s*\/?>/g)) {
+    const a = {};
+    for (const [, k, v] of m[1].matchAll(/([\w:.-]+)="([^"]*)"/g)) a[k] = unescapeXml(v);
+    const b = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/.exec(a.bounds ?? "");
+    if (!b) continue;
+    const [x1, y1, x2, y2] = b.slice(1).map(Number);
+    const el = uiElement({
+      type: a.class, text: a.text, label: a["content-desc"], id: a["resource-id"],
+      x: x1, y: y1, width: x2 - x1, height: y2 - y1,
+      enabled: a.enabled === undefined ? undefined : a.enabled === "true", clickable: a.clickable === "true",
+    });
+    if (!el) continue;
+    total++;
+    if (elements.length < MAX_UI_ELEMENTS) elements.push(el);
+  }
+  return { unit: "px", count: elements.length, total, truncated: total > elements.length, elements };
+}
+
+// idb `ui describe-all --json`: an array of accessibility elements (AXLabel, AXValue, AXUniqueId,
+// type, enabled, frame {x,y,width,height} or AXFrame "{{x, y}, {w, h}}", children?).
+function parseIosUi(raw) {
+  let data;
+  try { data = JSON.parse(raw); } catch { throw new HttpError(502, "idb did not return JSON"); }
+  if (!Array.isArray(data)) throw new HttpError(502, "unexpected idb output");
+  const elements = [];
+  let total = 0;
+  const walk = (list, depth) => {
+    if (!Array.isArray(list) || depth > MAX_UI_DEPTH) return;
+    for (const n of list) {
+      if (!n || typeof n !== "object") continue;
+      let f = n.frame;
+      if (!f || typeof f !== "object") {
+        const m = /^\{\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\s*,\s*\{\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\}\}$/.exec(String(n.AXFrame ?? ""));
+        f = m ? { x: Number(m[1]), y: Number(m[2]), width: Number(m[3]), height: Number(m[4]) } : {};
+      }
+      const el = uiElement({
+        type: n.type ?? n.role, text: n.AXValue, label: n.AXLabel, id: n.AXUniqueId,
+        x: f.x, y: f.y, width: f.width, height: f.height,
+        enabled: typeof n.enabled === "boolean" ? n.enabled : undefined,
+        clickable: IOS_CONTROLS.has(String(n.type ?? n.role ?? "").toLowerCase()),
+      });
+      if (el) {
+        total++;
+        if (elements.length < MAX_UI_ELEMENTS) elements.push(el);
+      }
+      walk(n.children, depth + 1);
+    }
+  };
+  walk(data, 0);
+  return { unit: "points", count: elements.length, total, truncated: total > elements.length, elements };
+}
+
+function tailLines(text, n) {
+  const lines = text.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  let out = lines.slice(-n).join("\n") + "\n";
+  if (Buffer.byteLength(out) > MAX_LOG_BYTES) out = Buffer.from(out).subarray(-MAX_LOG_BYTES).toString("utf8");
+  return out;
+}
+
+// ---- running commands -------------------------------------------------------------------------
+
+function makeRunner(env) {
+  return (bin, args, { timeout = DEFAULT_TIMEOUT_MS, maxBuffer = MAX_OUTPUT } = {}) => new Promise((resolve, reject) => {
+    const child = execFile(
+      bin, args,
+      { encoding: "buffer", maxBuffer, timeout, cwd: "/", env, windowsHide: true },
+      (err, stdout, stderr) => {
+        const errText = stderr ? stderr.toString("utf8") : "";
+        if (!err) return resolve({ stdout, stderr: errText });
+        const name = path.basename(bin);
+        if (err.code === "ENOENT") return reject(new RunError("missing", `${name} is not installed on the host`));
+        if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return reject(new RunError("too-large", `${name} produced too much output`));
+        if (err.killed) return reject(new RunError("timeout", `${name} timed out`));
+        reject(new RunError("failed", `${name} exited with ${err.code ?? err.signal}`, errText));
+      },
+    );
+    // Some tools (adb shell) wait on stdin; there is nothing to send.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+}
+
+// One device command at a time; a short queue, then 429. Keeps a looping caller from piling
+// screenshots or log dumps onto the host.
+function makeLimiter(maxQueue = MAX_QUEUE) {
+  let tail = Promise.resolve();
+  let pending = 0;
+  return (fn) => {
+    if (pending >= maxQueue) return Promise.reject(new HttpError(429, "bridge is busy; retry shortly"));
+    pending++;
+    const result = tail.then(fn);
+    tail = result.catch(() => {}).finally(() => { pending--; });
+    return result;
+  };
+}
+
+async function exec(ctx, tool, args, opts) {
+  const bin = ctx.bins[tool];
+  if (!bin) {
+    if (tool === "idb") throw new HttpError(501, "idb is not installed on the host (needed for iOS ui/tap/type)", { hint: IDB_HINT });
+    throw new HttpError(501, `${tool} is not available on the host`);
+  }
+  try {
+    return await ctx.limit(() => ctx.run(bin, args, opts));
+  } catch (e) {
+    if (!(e instanceof RunError)) throw e;
+    const status = e.kind === "missing" ? 501 : e.kind === "timeout" ? 504 : 502;
+    throw new HttpError(status, e.message, e.stderr ? { stderr: e.stderr.slice(-500) } : undefined);
+  }
+}
+
+// ---- devices ----------------------------------------------------------------------------------
+
+async function listDevices(ctx, platform) {
+  if (platform === "ios") {
+    const { stdout } = await exec(ctx, "xcrun", ["simctl", "list", "devices", "booted", "-j"]);
+    try { return { usable: parseSimctlDevices(stdout.toString("utf8")), hidden: 0 }; } catch (e) { throw new HttpError(502, e.message); }
+  }
+  const all = parseAdbDevices((await exec(ctx, "adb", ["devices", "-l"])).stdout.toString("utf8"))
+    .filter((d) => d.state === "device");
+  const usable = all.filter((d) => d.emulator || ctx.allowPhysical);
+  return { usable, hidden: all.length - usable.length };
+}
+
+// The device a request runs against. Always explicit: never the tool's own default, which could
+// be a physical phone (adb without -s, idb without --udid) or an arbitrary booted simulator.
+async function resolveDevice(ctx, platform, deviceId) {
+  const kind = platform === "ios" ? "booted iOS Simulator" : ctx.allowPhysical ? "connected Android device" : "running Android Emulator";
+  if (platform === "android" && deviceId && !ctx.allowPhysical && !EMULATOR_SERIAL.test(deviceId)) {
+    throw new HttpError(403, "only Android Emulators (emulator-*) are allowed; physical devices need PIS_MOBILE_ALLOW_PHYSICAL=1 on the host");
+  }
+  const { usable } = await listDevices(ctx, platform);
+  if (deviceId) {
+    if (!usable.some((d) => d.id === deviceId)) throw new HttpError(404, `${deviceId} is not a ${kind}`);
+    return deviceId;
+  }
+  if (usable.length === 1) return usable[0].id;
+  if (!usable.length) throw new HttpError(409, `no ${kind} found`);
+  throw new HttpError(409, `several ${kind}s are running; pass deviceId`, { devices: usable.map((d) => d.id) });
+}
+
+// ---- routes -----------------------------------------------------------------------------------
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+async function devicesRoute(ctx) {
+  const result = { ios: [], android: [] };
+  const errors = {};
+  for (const platform of ["ios", "android"]) {
+    try {
+      const { usable, hidden } = await listDevices(ctx, platform);
+      result[platform] = usable;
+      if (hidden) result.hiddenPhysicalAndroid = hidden;
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 429) throw e;
+      errors[platform] = e.message;
+    }
+  }
+  if (Object.keys(errors).length) result.errors = errors;
+  result.interact = ctx.role === "full";
+  result.urlSchemes = [...ctx.schemes];
+  return { status: 200, json: result };
+}
+
+// iOS: simctl writes the capture to a file, never stdout (`-` is taken as a filename). The file
+// goes in a fresh 0700 directory the bridge owns and is removed right after it has been read.
+async function iosScreenshot(ctx, req, device) {
+  const dir = fs.mkdtempSync(path.join(ctx.tmpDir ?? os.tmpdir(), "pis-mobile-shot-"));
+  try {
+    const file = path.join(dir, "shot.png");
+    const cmd = commandFor("screenshot", req, device, file);
+    await exec(ctx, cmd.tool, cmd.args, { timeout: cmd.timeout });
+    let st;
+    try { st = fs.lstatSync(file); } catch { throw new HttpError(502, "simctl did not write a screenshot"); }
+    if (!st.isFile() || st.size > MAX_OUTPUT) throw new HttpError(502, "unexpected screenshot output");
+    return fs.readFileSync(file);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const deviceRoute = (action) => async (ctx, input) => {
+  const req = validate(action, input, ctx);
+  const device = await resolveDevice(ctx, req.platform, req.deviceId);
+  if (action === "screenshot") {
+    const png = req.platform === "ios"
+      ? await iosScreenshot(ctx, req, device)
+      : (await exec(ctx, "adb", commandFor(action, req, device).args)).stdout;
+    if (png.length < 8 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) throw new HttpError(502, "screenshot command did not return a PNG");
+    return { status: 200, type: "image/png", body: png, headers: { "X-Device-Id": device } };
+  }
+  const cmd = commandFor(action, req, device);
+  const { stdout } = await exec(ctx, cmd.tool, cmd.args, { timeout: cmd.timeout, maxBuffer: cmd.maxBuffer });
+  if (action === "ui") {
+    const text = stdout.toString("utf8");
+    const ui = req.platform === "ios" ? parseIosUi(text) : parseAndroidUi(text);
+    return { status: 200, json: { platform: req.platform, deviceId: device, ...ui } };
+  }
+  if (action === "logs") {
+    return { status: 200, type: "text/plain; charset=utf-8", body: Buffer.from(tailLines(stdout.toString("utf8"), req.lines)), headers: { "X-Device-Id": device } };
+  }
+  return { status: 200, json: { ok: true, deviceId: device } };
+};
+
+// access "read": either token; "interact": the full token only.
+const ROUTES = {
+  "/devices": { GET: { access: "read", handler: devicesRoute } },
+  "/logs": { GET: { access: "read", query: true, handler: deviceRoute("logs") } },
+  "/screenshot": { POST: { access: "read", handler: deviceRoute("screenshot") } },
+  "/ui": { GET: { access: "read", query: true, handler: deviceRoute("ui") } },
+  "/tap": { POST: { access: "interact", handler: deviceRoute("tap") } },
+  "/type": { POST: { access: "interact", handler: deviceRoute("type") } },
+  "/open-url": { POST: { access: "interact", handler: deviceRoute("open-url") } },
+};
+
+// ---- auth and HTTP plumbing -------------------------------------------------------------------
+
+const digest = (s) => crypto.createHash("sha256").update(s).digest();
+
+// Returns "full", "read" or null. Compares fixed-length digests in constant time.
+function authenticate(header, tokens) {
+  const m = /^Bearer ([!-~]+)$/.exec(typeof header === "string" ? header : "");
+  if (!m) return null;
+  const given = digest(m[1]);
+  let role = null;
+  for (const name of ["full", "read"]) {
+    const token = tokens[name];
+    if (token && crypto.timingSafeEqual(given, digest(token)) && !role) role = name;
+  }
+  return role;
+}
+
+function send(res, status, type, body, headers = {}) {
+  res.writeHead(status, {
+    "Content-Type": type,
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    ...headers,
+  });
+  res.end(body);
+}
+
+const sendJson = (res, status, obj, headers) => send(res, status, "application/json", Buffer.from(JSON.stringify(obj) + "\n"), headers);
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    if (Number(req.headers["content-length"] ?? 0) > MAX_BODY) return reject(new HttpError(413, "request body too large"));
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(new HttpError(413, "request body too large")); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")); } catch { reject(new HttpError(400, "body is not valid JSON")); }
+    });
+    req.on("error", () => reject(new HttpError(400, "could not read request body")));
+  });
+}
+
+async function handle(req, res, base) {
+  // Auth first, so an unauthenticated caller learns nothing about the routes.
+  const role = authenticate(req.headers.authorization, base.tokens);
+  if (!role) return sendJson(res, 401, { error: "missing or invalid bearer token" }, { "WWW-Authenticate": "Bearer" });
+
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const route = Object.hasOwn(ROUTES, url.pathname) ? ROUTES[url.pathname] : undefined;
+  if (!route) return sendJson(res, 404, { error: "not found" });
+  const spec = Object.hasOwn(route, req.method ?? "") ? route[req.method] : undefined;
+  if (!spec) return sendJson(res, 405, { error: "method not allowed" }, { Allow: Object.keys(route).join(", ") });
+  if (spec.access === "interact" && role !== "full") {
+    return sendJson(res, 403, { error: "this session can only observe (devices, screenshot, logs, ui); interaction needs `pis --mobile-interact` (not available with --plan)" });
+  }
+
+  const input = spec.query ? Object.fromEntries(url.searchParams) : req.method === "POST" ? await readJson(req) : {};
+  const out = await spec.handler({ ...base, role }, input);
+  if (out.json) sendJson(res, out.status, out.json);
+  else send(res, out.status, out.type, out.body, out.headers);
+}
+
+// options: tokens {full?, read?}, bins {xcrun, adb, idb} (absolute paths or null), run, schemes,
+// allowPhysical, log, tmpDir (parent for screenshot temp dirs; default os.tmpdir()).
+function createServer({ tokens, bins, run, schemes = new Set(), allowPhysical = false, log = () => {}, tmpDir }) {
+  if (!tokens?.full && !tokens?.read) throw new Error("at least one token is required");
+  const base = { tokens, bins, run, schemes, allowPhysical, tmpDir, limit: makeLimiter() };
+  const server = http.createServer((req, res) => {
+    res.on("finish", () => log(`${req.method} ${(req.url ?? "").split("?")[0].slice(0, 100)} ${res.statusCode}`));
+    handle(req, res, base).catch((e) => {
+      if (res.headersSent) return res.destroy();
+      if (e instanceof HttpError) {
+        return sendJson(res, e.status, { error: e.message, ...e.extra }, e.status === 413 ? { Connection: "close" } : undefined);
+      }
+      log(`internal error: ${e?.stack ?? e}`);
+      sendJson(res, 500, { error: "internal error" });
+    });
+  });
+  server.headersTimeout = 10 * 1000;
+  server.requestTimeout = 120 * 1000;
+  server.maxHeadersCount = 50;
+  return server;
+}
+
+// ---- socket lifecycle -------------------------------------------------------------------------
+
+function probeSocket(file) {
+  return new Promise((resolve) => {
+    const c = net.connect(file);
+    c.once("connect", () => { c.destroy(); resolve(true); });
+    c.once("error", () => resolve(false));
+  });
+}
+
+// Binds to `file` with mode 0600 from the first instant (umask). Replaces a stale socket, never a
+// live one and never anything that is not a socket (a symlink planted there is refused).
+async function listen(server, file) {
+  let st = null;
+  try { st = fs.lstatSync(file); } catch { /* not there */ }
+  if (st) {
+    if (!st.isSocket()) throw new Error(`${file} exists and is not a socket`);
+    if (await probeSocket(file)) throw new Error(`a bridge is already listening on ${file}`);
+    fs.unlinkSync(file);
+  }
+  const previous = process.umask(0o177);
+  try {
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(file, () => { server.off("error", reject); resolve(); });
+    });
+  } finally {
+    process.umask(previous);
+  }
+  fs.chmodSync(file, 0o600);
+}
+
+// Reads a token file; refuses symlinks and files other users could read.
+function takeToken(file) {
+  const st = fs.lstatSync(file);
+  if (!st.isFile() || (st.mode & 0o077) !== 0) throw new Error(`${file} must be a regular file with mode 0600`);
+  const token = fs.readFileSync(file, "utf8").trim();
+  if (token.length < MIN_TOKEN_LENGTH || !/^[!-~]+$/.test(token)) throw new Error(`${file}: token must be at least ${MIN_TOKEN_LENGTH} printable characters`);
+  return token;
+}
+
+function parseArgs(argv) {
+  const opts = { denyDirs: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const [flag, value] = [argv[i], argv[i + 1]];
+    if (value === undefined) throw new Error(`${flag} needs a value`);
+    if (flag === "--socket") opts.socket = value;
+    else if (flag === "--token-file") opts.tokenFile = value;
+    else if (flag === "--read-token-file") opts.readTokenFile = value;
+    else if (flag === "--deny-dir") opts.denyDirs.push(value);
+    else if (flag === "--parent-pid" && /^\d+$/.test(value)) opts.parentPid = Number(value);
+    else throw new Error(`unknown argument ${flag}`);
+    i++;
+  }
+  if (!opts.socket) throw new Error("--socket is required");
+  if (!opts.tokenFile && !opts.readTokenFile) throw new Error("--token-file or --read-token-file is required");
+  return opts;
+}
+
+async function main(argv, env) {
+  const say = (m) => process.stderr.write(`${new Date().toISOString()} ${m}\n`);
+  let opts, tokens, schemes;
+  try {
+    opts = parseArgs(argv);
+    tokens = {
+      full: opts.tokenFile ? takeToken(opts.tokenFile) : undefined,
+      read: opts.readTokenFile ? takeToken(opts.readTokenFile) : undefined,
+    };
+    if (tokens.full && tokens.full === tokens.read) throw new Error("the two tokens must differ");
+    schemes = parseSchemes(env.PIS_MOBILE_URL_SCHEMES);
+  } catch (e) {
+    process.stderr.write(`pis-mobile-bridge: ${e.message}\n`);
+    return 2;
+  }
+  process.chdir("/");
+  const pathValue = safePath(env.PATH ?? "", opts.denyDirs);
+  const bins = resolveBinaries(TOOLS, pathValue, opts.denyDirs);
+  const allowPhysical = env.PIS_MOBILE_ALLOW_PHYSICAL === "1";
+  const server = createServer({ tokens, bins, schemes, allowPhysical, run: makeRunner(childEnv(env, pathValue)), log: say });
+  try { await listen(server, opts.socket); } catch (e) { process.stderr.write(`pis-mobile-bridge: ${e.message}\n`); return 1; }
+  say(`listening on ${opts.socket}; interact=${Boolean(tokens.full)} physical=${allowPhysical} schemes=[${[...schemes].join(" ")}] ` +
+    TOOLS.map((t) => `${t}=${bins[t] ?? "-"}`).join(" "));
+
+  const stop = () => {
+    try { fs.unlinkSync(opts.socket); } catch { /* already gone */ }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
+  // Ctrl-C in the terminal reaches pis's whole process group; the session decides when we stop.
+  process.on("SIGINT", () => {});
+  // Never outlive the pis session that started it, even if pis was killed without cleanup.
+  if (opts.parentPid) {
+    setInterval(() => { try { process.kill(opts.parentPid, 0); } catch { stop(); } }, 2000);
+  }
+  return null;
+}
+
+module.exports = {
+  HttpError, RunError, RESERVED_SCHEMES, validate, commandFor, resolveDevice, createServer, listen, authenticate,
+  parseSchemes, safePath, resolveBinaries, childEnv, takeToken, parseArgs, parseAdbDevices, parseSimctlDevices,
+  tailLines, shQuote, makeLimiter, parseAndroidUi, parseIosUi,
+};
+
+if (require.main === module) {
+  main(process.argv.slice(2), process.env).then((code) => { if (code !== null) process.exit(code); });
+}

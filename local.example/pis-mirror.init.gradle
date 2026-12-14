@@ -1,0 +1,12 @@
+// Optional Gradle init script. Copy to local/pis-mirror.init.gradle to add
+// your internal Maven/Artifactory repository as a fallback for Gradle builds.
+//
+// def mirror = 'https://artifacts.example.com/artifactory/mvn'
+// settingsEvaluated { settings ->
+//     settings.pluginManagement.repositories { maven { url = mirror } }
+//     try { settings.dependencyResolutionManagement.repositories { maven { url = mirror } } } catch (Throwable ignored) {}
+// }
+// allprojects {
+//     buildscript.repositories { maven { url = mirror } }
+//     repositories { maven { url = mirror } }
+// }

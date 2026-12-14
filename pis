@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+# pis: run pi inside the sandbox for the current directory.
+# All arguments are passed through to pi, e.g. `pis -c` to continue a session.
+#
+# Plan mode:
+#   pis --plan              explore and produce a plan; project mounted read-only
+#   pis --implement [FILE]  implement the approved plan (default: latest.md) in a
+#                            normal read-write session
+#   pis --plans             list saved plans for this project and exit
+#   pis --doctor            check host, Podman, image freshness, network, proxy and auth
+#
+# Extra directories (siblings etc.), mounted at the same path; repeatable:
+#   pis --add ../lib        read-only
+#   pis --add-rw ../lib     read-write (read-only in --plan mode)
+#
+# Mobile (host bridge to a running iOS Simulator / Android Emulator, see docs/verification.md):
+#   pis --mobile            observe only: devices, screenshot, logs, ui (also with --plan)
+#   pis --mobile-interact   also tap, type, open-url (not with --plan)
+#   PIS_MOBILE_URL_SCHEMES="myapp"  app schemes open-url may use (default none; web URLs never)
+#   PIS_MOBILE_ALLOW_PHYSICAL=1     also physical Android devices (default: emulators only)
+#
+# Env options:
+#   PIS_PORTS="4200 8080"   publish dev-server ports on 127.0.0.1
+#   PIS_SHELL=1             open a bash shell in the sandbox instead of pi
+#   PIS_PLAN_MOUNT=overlay  plan mode: allow throwaway writes instead of read-only
+set -euo pipefail
+
+SELF="$(readlink -f "$0" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$0")"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+# shellcheck source=config.sh
+. "$HERE/config.sh"
+
+MODE="normal"
+MOBILE=""
+IMPLEMENT_FILE=""
+ADD_RO=()
+ADD_RW=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help|-h)
+      sed -n '2,/^set /{ /^set /d; s/^# \{0,1\}//; p; }' "$0"
+      echo
+      echo "All other flags (e.g. -c, --model, --list-models) pass through to pi."
+      exit 0
+      ;;
+    --plan) MODE="plan"; shift ;;
+    --implement)
+      MODE="implement"; shift
+      # An optional bare filename may follow; anything starting with "-" is
+      # left for pi (e.g. `pis --implement -c`).
+      if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then
+        IMPLEMENT_FILE="$1"; shift
+      fi
+      ;;
+    --plans) MODE="list-plans"; shift ;;
+    --doctor) MODE="doctor"; shift ;;
+    --mobile) [ -n "$MOBILE" ] || MOBILE="observe"; shift ;;
+    --mobile-interact) MOBILE="interact"; shift ;;
+    --add|--add-rw)
+      [ $# -ge 2 ] || pis_die "$1 needs a directory"
+      [ -d "$2" ] || pis_die "$1: not a directory: $2"
+      d="$(cd "$2" && pwd -P)"
+      case "$d" in
+        /|"$HOME"|/Users|/home) pis_die "refusing to mount $d" ;;
+      esac
+      if [ "$1" = "--add-rw" ]; then ADD_RW+=("$d"); else ADD_RO+=("$d"); fi
+      shift 2
+      ;;
+    *) break ;;
+  esac
+done
+
+PROJECT="$(pwd -P)"
+if [ "$MODE" = "doctor" ]; then
+  fail=0
+  ok()   { printf '[OK]   %s\n' "$1"; }
+  warn() { printf '[WARN] %s\n' "$1"; }
+  bad()  { printf '[FAIL] %s\n' "$1"; fail=1; }
+
+  echo "pi-sandbox doctor"
+  echo "-----------------"
+  if command -v podman >/dev/null 2>&1; then
+    ok "podman found ($(podman --version | head -1))"
+  else
+    bad "podman not found (macOS: brew install podman && podman machine init --memory 8192 && podman machine start)"
+    exit 1
+  fi
+
+  if podman info >/dev/null 2>&1; then
+    ok "podman daemon/machine is reachable"
+  else
+    bad "podman is not running (macOS: podman machine start)"
+    exit 1
+  fi
+
+  mem_bytes="$(podman info --format '{{.Host.MemTotal}}' 2>/dev/null || echo 0)"
+  if [ "${mem_bytes:-0}" -gt 0 ]; then
+    mem_gib=$(( mem_bytes / 1024 / 1024 / 1024 ))
+    if [ "$mem_gib" -lt 6 ]; then
+      warn "podman VM memory is ${mem_gib} GiB (recommended >= 8 GiB for JDK/Chromium builds and Spring Boot)"
+    else
+      ok "podman VM memory: ${mem_gib} GiB"
+    fi
+  fi
+
+  if [ "$(uname -s)" = "Darwin" ]; then
+    case "$PROJECT" in
+      /Users/*) ok "project is under /Users (shared with podman machine)" ;;
+      *) warn "project ($PROJECT) is outside /Users; podman machine on macOS may not mount it" ;;
+    esac
+  fi
+
+  if podman image exists "$PIS_IMAGE" 2>/dev/null; then
+    pi_ver="$(podman image inspect --format '{{index .Config.Labels "pis.pi_version"}}' "$PIS_IMAGE" 2>/dev/null || true)"
+    img_hash="$(podman image inspect --format '{{index .Config.Labels "pis.build_hash"}}' "$PIS_IMAGE" 2>/dev/null || true)"
+    img_date="$(podman image inspect --format '{{index .Config.Labels "pis.build_date"}}' "$PIS_IMAGE" 2>/dev/null || true)"
+    cur_hash="$(pis_build_hash "$HERE")"
+    ok "image $PIS_IMAGE present (pi ${pi_ver:-unknown}, built ${img_date:-unknown})"
+    if [ -n "$img_hash" ] && [ "$img_hash" != "$cur_hash" ]; then
+      warn "image build_hash ($img_hash) differs from repo ($cur_hash); run ./setup.sh"
+    fi
+    if [ -n "$img_date" ]; then
+      age_days="$(python3 -c '
+import sys, datetime
+try:
+    d = datetime.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+    print((datetime.datetime.now(datetime.timezone.utc) - d).days)
+except Exception:
+    print(-1)
+' "$img_date" 2>/dev/null || echo -1)"
+      if [ "${age_days:- -1}" -ge 30 ]; then
+        warn "image is ${age_days} days old; run ./setup.sh --update for security patches"
+      fi
+    fi
+  else
+    bad "image $PIS_IMAGE missing; run ./setup.sh"
+  fi
+
+  if podman network exists "$PIS_NETWORK" 2>/dev/null; then
+    ok "network $PIS_NETWORK exists"
+  else
+    bad "network $PIS_NETWORK missing; run ./setup.sh"
+  fi
+
+  if podman container exists "$PIS_PROXY_NAME" 2>/dev/null; then
+    if [ "$(podman inspect -f '{{.State.Running}}' "$PIS_PROXY_NAME" 2>/dev/null)" = "true" ]; then
+      ok "proxy $PIS_PROXY_NAME is running"
+    else
+      warn "proxy $PIS_PROXY_NAME exists but is stopped (pis will start it)"
+    fi
+  else
+    bad "proxy $PIS_PROXY_NAME missing; run ./setup.sh"
+  fi
+
+  if [ -s "$PIS_STATE/agent/auth.json" ] || podman container exists "$PIS_KIRO_GW_NAME" 2>/dev/null; then
+    ok "model auth configured (auth.json and/or $PIS_KIRO_GW_NAME)"
+  else
+    warn "no model auth yet (run pis then /login, or ./setup.sh --kiro)"
+  fi
+
+  if podman container exists "$PIS_PG_NAME" 2>/dev/null; then
+    ok "postgres sidecar $PIS_PG_NAME configured"
+  else
+    ok "postgres sidecar not configured (optional: ./setup.sh --postgres)"
+  fi
+
+  mobile_tools=""
+  for t in node xcrun adb idb; do command -v "$t" >/dev/null 2>&1 && mobile_tools="$mobile_tools $t"; done
+  ok "--mobile host tools:${mobile_tools:- none} (optional; node plus xcrun and/or adb; idb for iOS tap/type)"
+
+  if [ -d "$HERE/local" ]; then    local_items="$(find "$HERE/local" -maxdepth 1 -mindepth 1 -exec basename {} + 2>/dev/null | sort | tr '\n' ' ' | sed 's/ $//')"
+    ok "local/ overlay present (${local_items:-empty})"
+  else
+    ok "no local/ overlay (using generic public defaults)"
+  fi
+
+  exit "$fail"
+fi
+
+case "$PROJECT" in
+  /|"$HOME"|/Users|/home) pis_die "refusing to mount $PROJECT. cd into a project directory first." ;;
+esac
+
+SLUG="$(pis_project_slug "$PROJECT")"
+PROJECT_PLANS="$PIS_PLANS/$SLUG"
+
+if [ "$MODE" = "list-plans" ]; then
+  if [ ! -d "$PROJECT_PLANS" ] || [ -z "$(ls -A "$PROJECT_PLANS" 2>/dev/null)" ]; then
+    echo "No plans yet for this project. Run: pis --plan"
+    exit 0
+  fi
+  for path in "$PROJECT_PLANS"/*.md; do
+    f="$(basename "$path")"
+    [ "$f" = "latest.md" ] && continue
+    status="$(awk -F': ' '/^status:/ {print $2; exit}' "$path" 2>/dev/null || true)"
+    title="$(awk -F': ' '/^title:/ {print $2; exit}' "$path" 2>/dev/null || true)"
+    printf '%-30s %-10s %s\n' "$f" "${status:-?}" "${title:-}"
+  done | sort -r
+  exit 0
+fi
+
+pis_require_podman
+pis_ensure_proxy
+pis_ensure_kiro_gw
+pis_ensure_postgres
+pis_sync_kiro_models
+
+if [ "${PIS_SKIP_UPDATE_CHECK:-0}" != "1" ] && podman image exists "$PIS_IMAGE" 2>/dev/null; then
+  _img_hash="$(podman image inspect --format '{{index .Config.Labels "pis.build_hash"}}' "$PIS_IMAGE" 2>/dev/null || true)"
+  _cur_hash="$(pis_build_hash "$HERE")"
+  if [ -n "$_img_hash" ] && [ "$_img_hash" != "$_cur_hash" ]; then
+    echo "pis: sandbox image is out of date with repo; run $HERE/setup.sh" >&2
+  fi
+fi
+
+mkdir -p "$PIS_STATE/sessions/$SLUG" "$PIS_STATE/empty-ro"
+chmod 700 "$PIS_STATE/sessions/$SLUG"
+
+# shellcheck disable=SC2054  # commas are inside values (NO_PROXY lists)
+args=(
+  run --rm
+  # map your host user onto uid 1000 (user "node") so file ownership stays yours
+  --userns=keep-id:uid=1000,gid=1000
+  --cap-drop=all
+  --security-opt no-new-privileges
+  # SELinux relabeling (:Z) of a whole project on every run is slow and risky;
+  # the mount set below is what confines the container.
+  --security-opt label=disable
+  --pids-limit "$PIS_PIDS"
+  --memory "$PIS_MEMORY"
+  # no route out except the proxy
+  --network "$PIS_NETWORK"
+  -e "HTTPS_PROXY=$PIS_PROXY_URL" -e "HTTP_PROXY=$PIS_PROXY_URL"
+  -e "https_proxy=$PIS_PROXY_URL" -e "http_proxy=$PIS_PROXY_URL"
+  -e "NO_PROXY=localhost,127.0.0.1,$PIS_KIRO_GW_NAME,$PIS_PG_NAME" -e "no_proxy=localhost,127.0.0.1,$PIS_KIRO_GW_NAME,$PIS_PG_NAME"
+  # JVM tools (Gradle, Maven, Kotlin) ignore HTTPS_PROXY; this covers all of them
+  -e "JAVA_TOOL_OPTIONS=-Dhttps.proxyHost=$PIS_PROXY_NAME -Dhttps.proxyPort=3128 -Dhttp.proxyHost=$PIS_PROXY_NAME -Dhttp.proxyPort=3128 -Dhttp.nonProxyHosts=localhost|127.0.0.1|$PIS_PG_NAME|$PIS_KIRO_GW_NAME"
+  -e "TERM=${TERM:-xterm-256color}"
+  -w "$PROJECT"
+  # sandbox-only pi config, login and per-project sessions
+  -v "$PIS_STATE/agent:/home/node/.pi/agent"
+  -v "$PIS_STATE/sessions/$SLUG:/home/node/.pi/agent/sessions"
+  -v "$HERE/extensions:/home/node/.pi/agent/extensions:ro"
+  # build caches survive between runs, separate from your host caches
+  -v pis-gradle:/home/node/.gradle
+  -v pis-m2:/home/node/.m2
+  -v pis-npm:/home/node/.npm
+)
+
+# Guard config files against container tampering (still editable on the host).
+for _cfg in settings.json models.json AGENTS.md; do
+  if [ -f "$PIS_STATE/agent/$_cfg" ]; then
+    args+=(-v "$PIS_STATE/agent/$_cfg:/home/node/.pi/agent/$_cfg:ro")
+  fi
+done
+
+# Share host skills without allowing the sandbox to modify them.
+if [ -d "$HOME/.agents/skills" ]; then
+  args+=(-v "$HOME/.agents/skills:/home/node/.pi/agent/skills:ro")
+fi
+
+# Organization/local overrides (from local/config.sh and local/*).
+[ -n "${PIS_NPM_REGISTRY:-}" ] && args+=(-e "NPM_CONFIG_REGISTRY=$PIS_NPM_REGISTRY")
+[ -n "${PIS_MVN_MIRROR:-}" ] && args+=(-e "PIS_MVN_MIRROR=$PIS_MVN_MIRROR")
+[ -n "${PIS_WEBSEARCH_BLOCK_DOMAINS:-}" ] && args+=(-e "PIS_WEBSEARCH_BLOCK_DOMAINS=$PIS_WEBSEARCH_BLOCK_DOMAINS")
+[ -n "${PIS_WEBSEARCH_BLOCK_SCOPES:-}" ] && args+=(-e "PIS_WEBSEARCH_BLOCK_SCOPES=$PIS_WEBSEARCH_BLOCK_SCOPES")
+if [ -f "$HERE/local/maven-settings.xml" ]; then
+  args+=(-v "$HERE/local/maven-settings.xml:/usr/local/etc/maven-settings.xml:ro")
+fi
+if [ -f "$HERE/local/pis-mirror.init.gradle" ]; then
+  args+=(-v "$HERE/local/pis-mirror.init.gradle:/home/node/.gradle/init.d/pis-mirror.gradle:ro")
+fi
+if [ -d "$HERE/local/skills" ]; then
+  args+=(-v "$HERE/local/skills:/home/node/.pi/agent/local-skills:ro")
+fi
+
+# Skills that only make sense in the sandbox (settings.json "skills" points here).
+if [ -d "$HERE/skills" ]; then
+  args+=(-v "$HERE/skills:/home/node/.pi/agent/sandbox-skills:ro")
+fi
+
+NAME_BASE="$(basename "$PROJECT" | tr -c 'a-zA-Z0-9_.-' '-')"
+
+case "$MODE" in
+  plan)
+    args+=(--name "pis-plan-$NAME_BASE-$$")
+    case "$PIS_PLAN_MOUNT" in
+      ro) args+=(-v "$PROJECT:$PROJECT:ro") ;;
+      overlay) args+=(-v "$PROJECT:$PROJECT:O") ;;
+      *) pis_die "unknown PIS_PLAN_MOUNT=$PIS_PLAN_MOUNT (use ro or overlay)" ;;
+    esac
+    mkdir -p "$PROJECT_PLANS"
+    chmod 700 "$PROJECT_PLANS"
+    args+=(-v "$PROJECT_PLANS:/plans")
+    args+=(-e PIS_MODE=plan -e PIS_PLAN_DIR=/plans -e GIT_OPTIONAL_LOCKS=0)
+    ;;
+  implement)
+    args+=(--name "pis-implement-$NAME_BASE-$$")
+    args+=(-v "$PROJECT:$PROJECT")
+    if [ -n "$IMPLEMENT_FILE" ]; then
+      case "$IMPLEMENT_FILE" in
+        /*) CANDIDATE="$IMPLEMENT_FILE" ;;
+        *) CANDIDATE="$PROJECT_PLANS/$IMPLEMENT_FILE" ;;
+      esac
+    else
+      CANDIDATE="$PROJECT_PLANS/latest.md"
+    fi
+    [ -f "$CANDIDATE" ] || pis_die "plan file not found: $CANDIDATE. Run 'pis --plan' first, or pass an explicit file."
+    REAL_PLANS="$(pis_realpath "$PROJECT_PLANS")"
+    REAL_CANDIDATE="$(pis_realpath "$CANDIDATE")"
+    case "$REAL_CANDIDATE" in
+      "$REAL_PLANS"/*) ;;
+      *) pis_die "--implement file must be inside $PROJECT_PLANS (got $CANDIDATE)" ;;
+    esac
+    args+=(-v "$PROJECT_PLANS:/plans:ro")
+    args+=(-e PIS_MODE=implement -e "PIS_PLAN_FILE=/plans/$(basename "$REAL_CANDIDATE")")
+    ;;
+  normal)
+    args+=(--name "pis-$NAME_BASE-$$")
+    args+=(-v "$PROJECT:$PROJECT")
+    ;;
+esac
+
+# Mask .git/hooks read-only in writable sessions so container code cannot plant
+# hooks that execute on the host during `git push` or `git status`.
+if [ "$MODE" != "plan" ] && [ -d "$PROJECT/.git/hooks" ]; then
+  args+=(-v "$PIS_STATE/empty-ro:$PROJECT/.git/hooks:ro")
+fi
+
+# Extra directories. Read-write only in normal/implement mode.
+if [ "$MODE" = "plan" ] && [ ${#ADD_RW[@]} -gt 0 ]; then ADD_RO+=("${ADD_RW[@]}"); ADD_RW=(); fi
+if [ ${#ADD_RO[@]} -gt 0 ]; then for d in "${ADD_RO[@]}"; do args+=(-v "$d:$d:ro"); done; fi
+if [ ${#ADD_RW[@]} -gt 0 ]; then for d in "${ADD_RW[@]}"; do args+=(-v "$d:$d"); done; fi
+if [ ${#ADD_RO[@]} -gt 0 ]; then
+  args+=(-e "PIS_EXTRA_RO=$(IFS=:; echo "${ADD_RO[*]}")")
+fi
+if [ ${#ADD_RW[@]} -gt 0 ]; then
+  args+=(-e "PIS_EXTRA_RW=$(IFS=:; echo "${ADD_RW[*]}")")
+fi
+
+# node_modules: a separate Linux volume per package directory, laid over the host's node_modules.
+# Native packages (esbuild, rollup, swc) are per OS, and the project directory is shared with the
+# host, so installing here would break the host's tools and vice versa. The volume persists, so the
+# install happens once. The host's node_modules is neither seen nor touched. PIS_NODE_MODULES=shared
+# switches this off.
+if [ "${PIS_NODE_MODULES:-volume}" = "volume" ]; then
+  while IFS= read -r pj; do
+    dir="$(dirname "$pj")"
+    # plan mode mounts the project read-only: a mount point can only be added where it already exists
+    [ "$MODE" = "plan" ] && [ "$PIS_PLAN_MOUNT" = "ro" ] && [ ! -d "$dir/node_modules" ] && continue
+    args+=(-v "pis-nm-$(printf '%s' "$dir" | shasum | cut -c1-12):$dir/node_modules:U")
+  done < <(find "$PROJECT" -maxdepth 4 \( -name node_modules -o -name .git -o -name target -o -name build -o -name dist \) -prune -o -name package.json -print 2>/dev/null)
+fi
+
+# Postgres sidecar coordinates, only when it exists (see ./setup.sh --postgres).
+if podman container exists "$PIS_PG_NAME" 2>/dev/null; then
+  args+=(-e "PIS_PG_HOST=$PIS_PG_NAME" -e "PIS_PG_PORT=5432" -e "PIS_PG_USER=$PIS_PG_USER" -e "PIS_PG_PASSWORD=$PIS_PG_PASSWORD")
+fi
+
+# Forward GitHub auth only when explicitly set (never auto-forward the host's broad `gh auth token`).
+GH_FWD="${PIS_GH_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
+[ -n "$GH_FWD" ] && args+=(-e "GH_TOKEN=$GH_FWD")
+
+# git identity only, read-only; no SSH keys or credential helpers
+if [ -f "$HOME/.gitconfig" ]; then
+  args+=(-v "$HOME/.gitconfig:/home/node/.gitconfig:ro")
+fi
+
+for port in ${PIS_PORTS:-}; do
+  args+=(-p "127.0.0.1:$port:$port")
+done
+
+if [ -t 0 ] && [ -t 1 ]; then
+  args+=(-it)
+else
+  args+=(-i)
+fi
+
+if [ "${PIS_SHELL:-0}" = "1" ]; then
+  run=(podman "${args[@]}" --entrypoint bash "$PIS_IMAGE")
+else
+  run=(podman "${args[@]}" "$PIS_IMAGE" "$@")
+fi
+[ -n "$MOBILE" ] || exec "${run[@]}"
+
+# ---- mobile bridge (pis --mobile / --mobile-interact) ------------------------------------------
+# One bridge per session, on the host, reachable from the container only through one Unix socket.
+# Observe sessions get a token the bridge only accepts for devices/screenshot/logs/ui.
+[ "$MODE" = "plan" ] && [ "$MOBILE" = "interact" ] && pis_die "--mobile-interact is not allowed with --plan (use --mobile to observe)"
+command -v node >/dev/null 2>&1 || pis_die "--mobile needs Node.js on the host for bin/pis-mobile-bridge (brew install node)"
+# The bridge runs on the host. If this checkout is writable from a sandbox, an earlier session
+# could have rewritten it, so refuse rather than run it.
+REAL_HERE="$(pis_realpath "$HERE")"
+for d in "$PROJECT" ${ADD_RW[@]+"${ADD_RW[@]}"}; do
+  case "$REAL_HERE/" in
+    "$(pis_realpath "$d")"/*) pis_die "--mobile refused: $HERE is inside a writable sandbox mount ($d), so the host bridge could have been modified" ;;
+  esac
+done
+
+MOBILE_DIR="$PIS_STATE/mobile"
+mkdir -p "$MOBILE_DIR" && chmod 700 "$MOBILE_DIR"
+MOBILE_SOCK="$MOBILE_DIR/bridge-$$.sock"
+# sun_path is 104 bytes on macOS
+[ ${#MOBILE_SOCK} -lt 100 ] || pis_die "socket path too long for a Unix socket: $MOBILE_SOCK (set a shorter PIS_STATE)"
+# Append-only; holds method, path and status per request, never tokens or bodies.
+MOBILE_LOG="$MOBILE_DIR/bridge.log"
+MOBILE_TOKEN_FILE="$MOBILE_DIR/token-$$"
+BRIDGE_PID=""
+TUNNEL_PID=""
+VM_SOCK=""
+SSH_VM=()
+
+mobile_cleanup() {
+  [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
+  [ -n "$VM_SOCK" ] && ssh "${SSH_VM[@]}" rm -rf "${VM_SOCK%/bridge.sock}" >/dev/null 2>&1 || true
+  if [ -n "$BRIDGE_PID" ]; then
+    kill "$BRIDGE_PID" 2>/dev/null || true
+    wait "$BRIDGE_PID" 2>/dev/null || true
+  fi
+  rm -f "$MOBILE_SOCK" "$MOBILE_TOKEN_FILE" "$MOBILE_DIR/bridge-$$.pid"
+}
+trap mobile_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Leftovers from a pis that was SIGKILLed (its bridge exits on its own via --parent-pid).
+for f in "$MOBILE_DIR"/bridge-*.pid; do
+  [ -f "$f" ] || continue
+  p="${f##*/bridge-}"; p="${p%.pid}"
+  kill -0 "$p" 2>/dev/null || rm -f "$f" "$MOBILE_DIR/bridge-$p.sock" "$MOBILE_DIR/token-$p"
+done
+
+MOBILE_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+[ ${#MOBILE_TOKEN} -eq 64 ] || pis_die "could not generate a mobile bridge token"
+(umask 077 && printf '%s\n' "$MOBILE_TOKEN" > "$MOBILE_TOKEN_FILE")
+if [ "$MOBILE" = "interact" ]; then token_flag=--token-file; else token_flag=--read-token-file; fi
+
+# Directories the sandbox can write to: the bridge never runs a binary from there.
+deny=(--deny-dir "$PROJECT" --deny-dir "$PIS_STATE")
+if [ ${#ADD_RW[@]} -gt 0 ]; then for d in "${ADD_RW[@]}"; do deny+=(--deny-dir "$d"); done; fi
+
+PIS_MOBILE_URL_SCHEMES="${PIS_MOBILE_URL_SCHEMES:-}" PIS_MOBILE_ALLOW_PHYSICAL="${PIS_MOBILE_ALLOW_PHYSICAL:-0}" \
+  node "$HERE/bin/pis-mobile-bridge" --socket "$MOBILE_SOCK" "$token_flag" "$MOBILE_TOKEN_FILE" \
+  "${deny[@]}" --parent-pid "$$" </dev/null >>"$MOBILE_LOG" 2>&1 &
+BRIDGE_PID=$!
+echo "$BRIDGE_PID" > "$MOBILE_DIR/bridge-$$.pid"
+for _ in $(seq 1 50); do
+  [ -S "$MOBILE_SOCK" ] && break
+  kill -0 "$BRIDGE_PID" 2>/dev/null || break
+  sleep 0.1
+done
+rm -f "$MOBILE_TOKEN_FILE"
+[ -S "$MOBILE_SOCK" ] || { tail -5 "$MOBILE_LOG" >&2; pis_die "mobile bridge did not start (log: $MOBILE_LOG)"; }
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  # Containers run in the Podman VM, where a macOS socket shared over virtiofs cannot be
+  # connected to. Forward it into the VM over Podman's own SSH connection instead.
+  read -r vm_port vm_user < <(podman machine inspect --format '{{.SSHConfig.Port}} {{.SSHConfig.RemoteUsername}}' 2>/dev/null | head -1) || true
+  vm_key="$(podman machine inspect --format '{{.SSHConfig.IdentityPath}}' 2>/dev/null | head -1 || true)"
+  [ -n "${vm_port:-}" ] && [ -n "${vm_user:-}" ] && [ -f "$vm_key" ] || pis_die "--mobile: could not read SSH settings from 'podman machine inspect'"
+  SSH_VM=(-i "$vm_key" -p "$vm_port" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$vm_user@127.0.0.1")
+  # Which VM uid the container user becomes depends on the machine (rootless: the machine user;
+  # rootful: a keep-id namespace uid), so the socket cannot rely on its owner. Instead it lives in
+  # a fresh 0700 directory of the machine user, in its runtime dir (not /run, not writable for
+  # it), and is made 0666. Other VM processes cannot pass the directory; the container reaches
+  # the socket only through its bind mount. The bearer token is still required.
+  vm_dir="$(ssh "${SSH_VM[@]}" 'mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/pis-mobile.XXXXXXXX"' 2>/dev/null || true)"
+  case "$vm_dir" in
+    /*/pis-mobile.*) ;;
+    *) pis_die "--mobile: cannot reach the podman machine over SSH" ;;
+  esac
+  case "$vm_dir" in *[!A-Za-z0-9/._-]*) pis_die "--mobile: unexpected directory in the VM: $vm_dir" ;; esac
+  VM_SOCK="$vm_dir/bridge.sock"
+  ssh -N -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
+    -R "$VM_SOCK:$MOBILE_SOCK" "${SSH_VM[@]}" </dev/null >>"$MOBILE_LOG" 2>&1 &
+  TUNNEL_PID=$!
+  for _ in $(seq 1 25); do
+    kill -0 "$TUNNEL_PID" 2>/dev/null || break
+    ssh "${SSH_VM[@]}" test -S "$VM_SOCK" >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  ssh "${SSH_VM[@]}" test -S "$VM_SOCK" >/dev/null 2>&1 || { tail -5 "$MOBILE_LOG" >&2; pis_die "--mobile: SSH socket forward into the podman machine failed (log: $MOBILE_LOG)"; }
+  # sshd creates -R sockets with its own umask (0177); the client cannot change that.
+  ssh "${SSH_VM[@]}" chmod 666 "$VM_SOCK" >/dev/null 2>&1 || pis_die "--mobile: could not set permissions on $VM_SOCK in the podman machine"
+  mount_src="$VM_SOCK"
+else
+  mount_src="$MOBILE_SOCK"
+fi
+
+# Probe the socket the way the session will see it (same user mapping, no capabilities, no
+# token): a reachable bridge answers 401. Anything else would only surface inside the session.
+probe="$(podman run --rm --userns=keep-id:uid=1000,gid=1000 --cap-drop=all --security-opt no-new-privileges \
+  --security-opt label=disable --network none -v "$mount_src:/run/pis-mobile.sock" --entrypoint curl "$PIS_IMAGE" \
+  -sS -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket /run/pis-mobile.sock http://bridge/devices 2>&1)" || true
+probe="${probe#000}"
+[ "$probe" = 401 ] || pis_die "--mobile: the sandbox cannot reach the bridge socket ($mount_src): $probe. Bridge log: $MOBILE_LOG. Plain 'pis' without --mobile is unaffected."
+
+# The token goes in by name, so its value is not in podman's argv.
+export PIS_MOBILE_TOKEN="$MOBILE_TOKEN"
+run=("${run[0]}" "${run[1]}" -v "$mount_src:/run/pis-mobile.sock" -e PIS_MOBILE_TOKEN -e "PIS_MOBILE=$MOBILE" "${run[@]:2}")
+echo "pis: mobile bridge ($MOBILE) on /run/pis-mobile.sock; log: $MOBILE_LOG" >&2
+set +e
+"${run[@]}"
+status=$?
+set -e
+exit "$status"

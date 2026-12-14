@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+"""GitHub CLI guard allowing inspection and issue management (not an API boundary)."""
+
+import os
+import sys
+
+# Exact commands only: new gh commands are denied until explicitly reviewed.
+ALLOWED = {
+    "repo": {"view", "list"},
+    "pr": {"view", "list", "status", "diff", "checks"},
+    "issue": {
+        "view", "list", "status", "create", "edit", "delete", "close", "reopen",
+        "comment", "lock", "unlock", "pin", "unpin", "transfer",
+    },
+    "release": {"view", "list", "download"},
+    "run": {"view", "list", "download"},
+    "workflow": {"view", "list"},
+    "search": {"code", "commits", "issues", "prs", "repos"},
+}
+
+
+def allowed(args):
+    # gh accepts repository selection before the command. Do not guess which
+    # other flags take values: unrecognized prefixes must fail closed.
+    args = list(args)
+    while args:
+        if args[0] in ("-R", "--repo"):
+            if len(args) < 2 or args[1].startswith("-"):
+                return False
+            args = args[2:]
+        elif args[0].startswith("--repo=") or (
+            args[0].startswith("-R") and len(args[0]) > 2
+        ):
+            args = args[1:]
+        else:
+            break
+    if args in ([], ["--version"], ["--help"], ["-h"]):
+        return True
+    if len(args) < 2 or args[1] not in ALLOWED.get(args[0], set()):
+        return False
+    # Keep browser execution outside the sandbox workflow.
+    return not any(arg in ("--web", "-w") or arg.startswith("--web=") for arg in args[2:])
+
+
+def main():
+    if not allowed(sys.argv[1:]):
+        print(
+            "Sandbox: gh command blocked. Only approved inspection and issue-management "
+            "commands are allowed. Run other GitHub changes on the host. "
+            "Raw API, aliases and extensions are blocked.",
+            file=sys.stderr,
+        )
+        return 126
+    env = os.environ.copy()
+    # Ignore user aliases/extensions/config and disable external pager/browser
+    # execution. Authenticate with GH_TOKEN/GITHUB_TOKEN, not a writable config.
+    env.update(GH_CONFIG_DIR="/etc/pis-gh", GH_PAGER="cat", PAGER="cat", GH_BROWSER="false")
+    os.execve("/usr/bin/gh", ["gh", *sys.argv[1:]], env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

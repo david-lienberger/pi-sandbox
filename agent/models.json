@@ -1,0 +1,93 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "kiro-gw": {
+      "name": "Kiro (gateway)",
+      "baseUrl": "http://pi-kiro-gw:8000",
+      "api": "anthropic-messages",
+      "apiKey": "!cat /home/node/.pi/agent/kiro-gw.key",
+      "compat": {
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false
+      },
+      "models": [
+        {
+          "id": "claude-sonnet-4.6",
+          "name": "Kiro Claude Sonnet 4.6",
+          "contextWindow": 1000000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "claude-opus-4.7",
+          "name": "Kiro Claude Opus 4.7",
+          "contextWindow": 1000000,
+          "maxTokens": 32000,
+          "compat": {
+            "supportsTemperature": false
+          }
+        },
+        {
+          "id": "claude-opus-4.6",
+          "name": "Kiro Claude Opus 4.6",
+          "contextWindow": 1000000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "claude-opus-4.5",
+          "name": "Kiro Claude Opus 4.5",
+          "contextWindow": 200000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "claude-sonnet-4.5",
+          "name": "Kiro Claude Sonnet 4.5",
+          "contextWindow": 200000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "claude-sonnet-4",
+          "name": "Kiro Claude Sonnet 4",
+          "contextWindow": 200000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "claude-haiku-4.5",
+          "name": "Kiro Claude Haiku 4.5",
+          "contextWindow": 200000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "deepseek-3.2",
+          "name": "Kiro DeepSeek 3.2",
+          "contextWindow": 164000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "glm-5",
+          "name": "Kiro GLM-5",
+          "contextWindow": 200000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "minimax-m2.5",
+          "name": "Kiro MiniMax M2.5",
+          "contextWindow": 196000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "minimax-m2.1",
+          "name": "Kiro MiniMax M2.1",
+          "contextWindow": 196000,
+          "maxTokens": 32000
+        },
+        {
+          "id": "qwen3-coder-next",
+          "name": "Kiro Qwen3 Coder Next",
+          "contextWindow": 256000,
+          "maxTokens": 32000
+        }
+      ]
+    }
+  }
+}

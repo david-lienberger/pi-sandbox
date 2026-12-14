@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly fresh rebuild to catch OS/Chromium/JDK security updates and test them
+    - cron: "0 6 * * 1"
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Run Node unit tests
+        run: |
+          for t in tests/*.mjs; do
+            echo "=== $t ==="
+            node --test "$t"
+          done
+      - name: Run shellcheck
+        run: shellcheck --severity=error -x pis setup.sh selftest.sh config.sh pis-usage skills/*/scripts/*.sh
+
+  sandbox-selftest:
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build sandbox and run selftest
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            ./setup.sh --update
+          else
+            ./setup.sh
+            ./selftest.sh
+          fi

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# pis-usage: token usage from the sandbox's pi session logs.
+#   ./pis-usage              per day and model, last 7 days
+#   ./pis-usage 30           last 30 days
+#   ./pis-usage all          everything
+#   ./pis-usage 7 project    per project instead of per day
+# Kiro counts are estimates (the gateway can't load its tokenizer) and Kiro bills in
+# credits, not tokens: check the real credit balance in the Kiro app.
+set -euo pipefail
+DIR="${PIS_STATE:-$HOME/.pi-sandbox}/agent/sessions"
+DAYS="${1:-7}"; BY="${2:-day}"
+[ -d "$DIR" ] || { echo "no sessions in $DIR" >&2; exit 1; }
+if [ "$DAYS" = all ]; then SINCE="0000"; else SINCE="$(date -v-"$DAYS"d +%F 2>/dev/null || date -d "-$DAYS days" +%F)"; fi
+find "$DIR" -name '*.jsonl' -print0 | xargs -0 -n50 jq -c --arg since "$SINCE" --arg by "$BY" '
+  select(.message.role=="assistant" and .message.usage != null and (.timestamp[0:10] >= $since))
+  | {k: (if $by=="project" then (input_filename|split("/")[-2]|ltrimstr("--")|rtrimstr("--")) else .timestamp[0:10] end),
+     m: ((.message.provider // "?") + "/" + (.message.model // "?")),
+     i: (.message.usage.input // 0), o: (.message.usage.output // 0),
+     c: ((.message.usage.cacheRead // 0) + (.message.usage.cacheWrite // 0))}' 2>/dev/null \
+| jq -s -r '
+  group_by([.k,.m]) | map({k:.[0].k, m:.[0].m, n:length, i:(map(.i)|add), o:(map(.o)|add), c:(map(.c)|add)})
+  | sort_by(.k,.m) | (["WHEN/PROJECT","MODEL","MSGS","INPUT","OUTPUT","CACHE"]|@tsv),
+    (.[] | [.k,.m,.n,.i,.o,.c]|@tsv),
+    ("TOTAL\t\t\(map(.n)|add)\t\(map(.i)|add)\t\(map(.o)|add)\t\(map(.c)|add)")' \
+| column -t -s $'\t'

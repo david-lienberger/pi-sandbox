@@ -1,0 +1,10 @@
+# Local company/environment overlay (secrets, internal registries, domains)
+local/
+.pis-certs/
+
+# Local research, backups, and OS/editor artifacts
+research/
+.bak/
+.DS_Store
+__pycache__/
+*.pyc
